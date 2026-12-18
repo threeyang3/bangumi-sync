@@ -1,9 +1,10 @@
 import { UserCollection } from '../../common/api/types';
+import { createPreviewReader } from '../api/previewSubjects';
 import { LocalPropertyValueMap } from '../ui/localPropertyModal';
 import { StatusSyncService } from './statusSyncService';
 import { SyncManager } from './syncManager';
 import { SyncResultWithRollback } from './syncStatus';
-import { StatusSyncDiff, StatusSyncFieldSelection, hasSelectedStatusChanges } from './statusSyncTypes';
+import { StatusSyncDiff, StatusSyncFieldSelection, hasSelectedPlatformFields, hasSelectedStatusChanges } from './statusSyncTypes';
 import { withWriteOperation } from './writeOperationGate';
 import { cloudSnapshot, collectionSnapshot } from './cloudSnapshots';
 import { tnFormat } from '../i18n';
@@ -52,8 +53,9 @@ export class ComprehensiveSyncService {
 	async prepare(selection: StatusSyncFieldSelection, cancelled = () => false, onProgress?: (current: number, total: number) => void): Promise<ComprehensiveSyncPlan> {
 		return withWriteOperation('comprehensive-sync', async lease => {
 			const contextIsValid = this.manager.createSyncContextValidator();
+			const expired = () => cancelled() || !contextIsValid();
 			const assertCurrent = () => {
-				if (cancelled() || !contextIsValid()) throw new Error('Preview cancelled or settings changed. Refresh and retry.');
+				if (expired()) throw new Error('Preview cancelled or settings changed. Refresh and retry.');
 			};
 			assertCurrent();
 			const data = await this.manager.prepareComprehensiveSync(lease, cancelled);
@@ -98,8 +100,11 @@ export class ComprehensiveSyncService {
 				}
 			}
 			const byId = new Map(diffs.map(diff => [diff.subjectId, diff]));
+			const readPreview = selection.user.episodeStatus && hasSelectedPlatformFields(selection)
+				? createPreviewReader(this.manager.client, snapshots.filter(s => s.localSnapshot.shouldLoadEpisodeStatus).map(s => s.subjectId), expired)
+				: undefined;
 			await this.statusService.loadBackgroundDiffs(selection, snapshots, {
-				isDisposed: cancelled,
+				isDisposed: cancelled, readPreview,
 				updateBackgroundProgress: (current, total) => onProgress?.(current, total),
 				updateDiff: (id, patch) => { const diff = byId.get(id); if (diff) Object.assign(diff, patch); },
 			}, undefined, this.concurrency, true);

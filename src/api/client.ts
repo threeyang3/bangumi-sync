@@ -18,6 +18,7 @@ import {
 	UserEpisodeCollection,
 } from '../../common/api/types';
 import { API_BASE_URL, ENDPOINTS, DEFAULT_HEADERS } from '../../common/api/endpoints';
+import { parsePreviewSubjects, PreviewSubject } from './previewSubjects';
 import { bangumiRequestScheduler } from './requestScheduler';
 
 class RequestCancelledError extends Error {}
@@ -324,6 +325,17 @@ export class BangumiClient {
 			}
 			throw error;
 		}
+	}
+
+	async getPreviewSubjects(ids: number[], cancelled: () => boolean): Promise<Map<number, PreviewSubject>> {
+		const fields = ids.map(id => `s${id}:subject(id:${id}) { ...Fields }`).join(' ');
+		const query = `query Compare { ${fields} } fragment Fields on Subject { id type redirect eps volumes infobox { key values { v } } }`;
+		// This optional read falls back to REST instead of adding a second retry cycle.
+		const response = await this.scheduledRequest({
+			url: this.baseUrl + ENDPOINTS.GRAPHQL, method: 'POST', headers: this.getHeaders(),
+			body: JSON.stringify({ query }), throw: false,
+		}, cancelled);
+		return response.status === 200 ? parsePreviewSubjects(response.json, ids) : new Map();
 	}
 
 	/**

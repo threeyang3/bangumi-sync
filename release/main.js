@@ -4507,6 +4507,7 @@ var import_obsidian4 = require("obsidian");
 var API_BASE_URL = "https://api.bgm.tv";
 var ENDPOINTS = {
   // 条目相关
+  GRAPHQL: "/v0/graphql",
   CALENDAR: "/calendar",
   SUBJECTS: "/v0/subjects",
   SUBJECT_BY_ID: (id) => `/v0/subjects/${id}`,
@@ -4543,6 +4544,47 @@ var DEFAULT_HEADERS = {
   "Content-Type": "application/json",
   "User-Agent": "Bangumi-Obsidian-Plugin/1.0.0"
 };
+
+// src/api/previewSubjects.ts
+var BATCH_SIZE = 10;
+function parsePreviewSubjects(json, ids) {
+  var _a, _b;
+  const result = json;
+  const subjects = /* @__PURE__ */ new Map();
+  for (const id of ids) {
+    const alias = `s${id}`;
+    const row = (_a = result == null ? void 0 : result.data) == null ? void 0 : _a[alias];
+    if (!row || row.id !== id || row.redirect !== 0 || ((_b = result.errors) == null ? void 0 : _b.some((e) => {
+      var _a2;
+      return !((_a2 = e.path) == null ? void 0 : _a2.length) || e.path[0] === alias;
+    }))) continue;
+    if (![row.eps, row.volumes].every((n) => Number.isSafeInteger(n) && n >= 0) || !Array.isArray(row.infobox) || !row.infobox.every((item) => typeof (item == null ? void 0 : item.key) === "string" && Array.isArray(item.values) && item.values.every((value) => typeof (value == null ? void 0 : value.v) === "string"))) continue;
+    const infobox = row.infobox.map((item) => ({ key: item.key, value: item.values.map((value) => value.v).join("\u3001") }));
+    subjects.set(id, { type: row.type, eps: row.eps, volumes: row.volumes, infobox });
+  }
+  return subjects;
+}
+function createPreviewReader(client, ids, cancelled) {
+  const pending = /* @__PURE__ */ new Map();
+  let disabled = false;
+  for (let start = 0; start < ids.length - 1; start += BATCH_SIZE) {
+    const batch = ids.slice(start, start + BATCH_SIZE);
+    let result;
+    const load = () => result != null ? result : result = client.getPreviewSubjects(batch, cancelled).catch((error) => {
+      if (cancelled()) throw error;
+      return /* @__PURE__ */ new Map();
+    });
+    for (const id of batch) pending.set(id, load);
+  }
+  return async (id) => {
+    const load = pending.get(id);
+    if (!load || disabled) return void 0;
+    pending.delete(id);
+    const subjects = await load();
+    if (!subjects.size) disabled = true;
+    return subjects.get(id);
+  };
+}
 
 // src/api/requestScheduler.ts
 var RequestScheduler = class {
@@ -4842,6 +4884,18 @@ var BangumiClient = class {
       }
       throw error;
     }
+  }
+  async getPreviewSubjects(ids, cancelled) {
+    const fields = ids.map((id) => `s${id}:subject(id:${id}) { ...Fields }`).join(" ");
+    const query = `query Compare { ${fields} } fragment Fields on Subject { id type redirect eps volumes infobox { key values { v } } }`;
+    const response = await this.scheduledRequest({
+      url: this.baseUrl + ENDPOINTS.GRAPHQL,
+      method: "POST",
+      headers: this.getHeaders(),
+      body: JSON.stringify({ query }),
+      throw: false
+    }, cancelled);
+    return response.status === 200 ? parsePreviewSubjects(response.json, ids) : /* @__PURE__ */ new Map();
   }
   /**
    * 获取条目详情
@@ -16124,9 +16178,11 @@ var StatusSyncBackgroundLoader = class {
       }
       callbacks.updateDiff(snapshot.subjectId, loadingPatch);
       try {
+        const [preview, entries] = callbacks.readPreview && snapshot.localSnapshot.shouldLoadEpisodeStatus ? await Promise.all([callbacks.readPreview(snapshot.subjectId), this.client.getUserEpisodeStatus(snapshot.subjectId)]) : [];
+        if (callbacks.isDisposed()) return;
         const [episodeStatus, platformResult] = await Promise.all([
-          selection.user.episodeStatus && snapshot.localSnapshot.shouldLoadEpisodeStatus ? this.buildEpisodeStatusDiff(snapshot, context) : Promise.resolve(null),
-          hasSelectedPlatformFields(selection) && snapshot.localSnapshot.shouldLoadPlatformData ? this.buildPlatformFieldDiffs(snapshot, context, selection) : Promise.resolve(null)
+          selection.user.episodeStatus && snapshot.localSnapshot.shouldLoadEpisodeStatus ? this.buildEpisodeStatusDiff(snapshot, context, entries) : Promise.resolve(null),
+          hasSelectedPlatformFields(selection) && snapshot.localSnapshot.shouldLoadPlatformData ? this.buildPlatformFieldDiffs(snapshot, context, selection, preview, entries) : Promise.resolve(null)
         ]);
         if (callbacks.isDisposed()) {
           return;
@@ -16161,11 +16217,12 @@ var StatusSyncBackgroundLoader = class {
       }
     });
   }
-  async buildPlatformFieldDiffs(snapshot, context, selection) {
+  async buildPlatformFieldDiffs(snapshot, context, selection, preview, entries) {
     return this.getOrCreateCachedPromise(
       context.platformDiffCache,
       snapshot.subjectId,
       async () => {
+        var _a;
         const collection = snapshot.collection;
         if (collection.subject_type !== 2 /* Anime */ && collection.subject_type !== 6 /* Real */ && collection.subject_type !== 1 /* Book */) {
           return { fields: [] };
@@ -16173,11 +16230,7 @@ var StatusSyncBackgroundLoader = class {
         if (!snapshot.localSnapshot.shouldLoadPlatformData) {
           return { fields: [] };
         }
-        const subject = await this.getOrCreateCachedPromise(
-          context.subjectCache,
-          snapshot.subjectId,
-          () => this.client.getSubject(snapshot.subjectId)
-        );
+        const subject = preview && preview.type === collection.subject_type && entries ? { ...preview, total_episodes: entries.length, platform: void 0 } : await this.getOrCreateCachedPromise(context.subjectCache, snapshot.subjectId, () => this.client.getSubject(snapshot.subjectId));
         const parsedInfo = parseInfoByType(subject.infobox, subject.type, subject.platform);
         const cloudPayload = this.buildPlatformSyncPayload(subject, parsedInfo);
         const cloudPlatformSnapshot = context.captureCloudSnapshots ? cloudSnapshot(Object.fromEntries(Object.entries(cloudPayload).filter(([key]) => selection.platform[key]))) : void 0;
@@ -16246,7 +16299,7 @@ var StatusSyncBackgroundLoader = class {
           localContext.progress,
           cloudPayload.progress
         );
-        const episodes = context.captureCloudSnapshots && fields.some((field) => field.key === "episodeCount" && field.hasDiff) ? (await this.client.getEpisodes(snapshot.subjectId)).data : void 0;
+        const episodes = context.captureCloudSnapshots && fields.some((field) => field.key === "episodeCount" && field.hasDiff) ? (_a = entries == null ? void 0 : entries.map((entry) => entry.episode)) != null ? _a : (await this.client.getEpisodes(snapshot.subjectId)).data : void 0;
         if (!context.captureCloudSnapshots && fields.length === 0) return { fields: [] };
         return {
           fields,
@@ -16272,7 +16325,7 @@ var StatusSyncBackgroundLoader = class {
       volumeCount
     };
   }
-  async buildEpisodeStatusDiff(snapshot, context) {
+  async buildEpisodeStatusDiff(snapshot, context, entries) {
     if (!this.episodeStatusManager || !snapshot.localSnapshot.shouldLoadEpisodeStatus) {
       return {
         localValue: this.episodeStatusManager ? this.episodeStatusManager.summarizeEpisodeStatuses(snapshot.localSnapshot.episodeStatusMap) : null,
@@ -16284,7 +16337,7 @@ var StatusSyncBackgroundLoader = class {
     const cloudMap = await this.getOrCreateCachedPromise(
       context.cloudEpisodeStatusCache,
       snapshot.subjectId,
-      () => this.episodeStatusManager.getCloudEpisodeStatusMap(snapshot.subjectId)
+      () => this.episodeStatusManager.getCloudEpisodeStatusMap(snapshot.subjectId, entries)
     );
     const localValue = this.episodeStatusManager.summarizeEpisodeStatuses(snapshot.localSnapshot.episodeStatusMap);
     const cloudValue = this.episodeStatusManager.summarizeEpisodeStatuses(cloudMap);
@@ -20402,8 +20455,8 @@ var EpisodeStatusManager = class {
   /**
    * 获取云端单集状态映射
    */
-  async getCloudEpisodeStatusMap(subjectId) {
-    const userEpisodes = await this.client.getUserEpisodeStatus(subjectId);
+  async getCloudEpisodeStatusMap(subjectId, entries) {
+    const userEpisodes = entries != null ? entries : await this.client.getUserEpisodeStatus(subjectId);
     const statusMap = /* @__PURE__ */ new Map();
     for (const userEp of userEpisodes) {
       if (!userEp.type || !userEp.episode) {
@@ -21459,8 +21512,9 @@ var ComprehensiveSyncService = class {
     return withWriteOperation("comprehensive-sync", async (lease) => {
       var _a;
       const contextIsValid = this.manager.createSyncContextValidator();
+      const expired = () => cancelled() || !contextIsValid();
       const assertCurrent = () => {
-        if (cancelled() || !contextIsValid()) throw new Error("Preview cancelled or settings changed. Refresh and retry.");
+        if (expired()) throw new Error("Preview cancelled or settings changed. Refresh and retry.");
       };
       assertCurrent();
       const data = await this.manager.prepareComprehensiveSync(lease, cancelled);
@@ -21512,8 +21566,10 @@ var ComprehensiveSyncService = class {
         }
       }
       const byId = new Map(diffs.map((diff) => [diff.subjectId, diff]));
+      const readPreview = selection.user.episodeStatus && hasSelectedPlatformFields(selection) ? createPreviewReader(this.manager.client, snapshots.filter((s) => s.localSnapshot.shouldLoadEpisodeStatus).map((s) => s.subjectId), expired) : void 0;
       await this.statusService.loadBackgroundDiffs(selection, snapshots, {
         isDisposed: cancelled,
+        readPreview,
         updateBackgroundProgress: (current, total) => onProgress == null ? void 0 : onProgress(current, total),
         updateDiff: (id, patch) => {
           const diff = byId.get(id);
