@@ -6,6 +6,7 @@ import { StatusSyncService } from '../../src/sync/statusSyncService';
 import { SyncManager } from '../../src/sync/syncManager';
 import { createDefaultStatusSyncFieldSelection } from '../../src/sync/statusSyncTypes';
 import { withWriteOperation } from '../../src/sync/writeOperationGate';
+import { setRequestUrlHandler } from '../mocks/obsidian';
 import { InMemoryVault } from '../mocks/inMemoryVault';
 import { EpisodeStatusManager } from '../../src/episode/episodeStatusManager';
 import { LocalEpisodeStatus } from '../../src/episode/types';
@@ -44,6 +45,87 @@ function setup() {
 	selection.user.comment = selection.user.tags = selection.user.status = selection.user.episodeStatus = false;
 	return { vault, one, two, manager, status, service, selection, readCloud, remote, readSelected };
 }
+
+describe('comprehensive preview requests', () => {
+	function preview(count: number, missing?: number) {
+		const { vault, manager, selection, remote, readCloud } = setup();
+		const rows = Array.from({ length: count }, (_, i) => {
+			const id = i + 1;
+			if (id > 2) vault.addFile(`ACGN/${id}.md`, `---\nid: ${id}\n---`);
+			const row = collection(id);
+			row.subject_type = row.subject.type = SubjectType.Anime;
+			remote.set(id, row);
+			return row;
+		});
+		readCloud.mockResolvedValue(rows);
+		selection.user.episodeStatus = selection.platform.episodeCount = selection.platform.start = true;
+		const episodes = new EpisodeStatusManager(vault.app, manager.client);
+		const status = new StatusSyncService(vault.app, manager.client, new SubjectDocumentService(vault.app, episodes), episodes);
+		const service = new ComprehensiveSyncService(manager, status);
+		const data = [1, 2].map(id => ({ id, type: id - 1, name: '', name_cn: '', ep: id, sort: id, duration: '', airdate: '', comment: 0, desc: '' }));
+		const states = vi.spyOn(manager.client, 'getUserEpisodeStatus').mockResolvedValue(data.map(episode => ({ episode, type: 0, updated_at: 0 })));
+		const catalog = vi.spyOn(manager.client, 'getEpisodes').mockResolvedValue({ data, total: 2, offset: 0, limit: 100 });
+		const detail = vi.spyOn(manager.client, 'getSubject').mockImplementation(id => Promise.resolve({ ...subject(id), type: SubjectType.Anime,
+			total_episodes: 2, eps: 1, infobox: [{ key: '放送开始', value: '2020' }] }));
+		const item = (id: number) => ({ id, type: 2, redirect: 0, eps: 1, volumes: 0, infobox: [{ key: '放送开始', values: [{ v: '2020' }] }] });
+		const subjects: Record<string, ReturnType<typeof item>> = {};
+		for (const { subject_id: id } of rows) if (id !== missing) subjects[`s${id}`] = item(id);
+		const request = vi.fn(() => Promise.resolve({ status: 200, arrayBuffer: new ArrayBuffer(0), json: { data: subjects } }));
+		setRequestUrlHandler(request);
+		return { service, selection, states, catalog, detail, request, subjects };
+	}
+
+	it('shares a batch and all episodes including unmarked specials, then rechecks via REST', async () => {
+		const { service, selection, states, catalog, detail, request } = preview(2);
+		const plan = await service.prepare(selection);
+		expect(request).toHaveBeenCalledTimes(1);
+		expect(states).toHaveBeenCalledTimes(2);
+		expect(detail).not.toHaveBeenCalled(); expect(catalog).not.toHaveBeenCalled();
+		expect(plan.diffs[0].platformSyncPayload).toMatchObject({ episodeCount: 2, start: '2020' });
+		await service.execute(plan, new Set());
+		expect(detail).toHaveBeenCalled(); expect(catalog).toHaveBeenCalled();
+		expect(request).toHaveBeenCalledTimes(1);
+	});
+
+	it('accepts empty infobox lists but falls back for a malformed start date', async () => {
+		const { service, selection, detail, subjects } = preview(2);
+		subjects.s1.infobox.push({ key: '别名', values: [] });
+		Object.assign(subjects.s2.infobox[0], { values: [{ v: null }] });
+		const plan = await service.prepare(selection);
+		expect(plan.failures).toEqual([]);
+		expect(detail.mock.calls.map(([id]) => id)).toEqual([2]);
+		expect(plan.diffs.map(diff => diff.platformSyncPayload?.start)).toEqual(['2020', '2020']);
+	});
+
+	it('falls back only for the missing subject', async () => {
+		const { service, selection, detail } = preview(2, 2);
+		expect((await service.prepare(selection)).failures).toEqual([]);
+		expect(detail.mock.calls.map(([id]) => id)).toEqual([2]);
+	});
+
+	it('does not start REST fallback when the preview closes during a batch', async () => {
+		const { service, selection, request, detail } = preview(2);
+		let closed = false;
+		request.mockImplementationOnce(() => {
+			closed = true;
+			return Promise.reject(new Error('cancelled'));
+		});
+		await expect(service.prepare(selection, () => closed)).rejects.toThrow('Preview cancelled');
+		expect(detail).not.toHaveBeenCalled();
+	});
+
+	it('stops probing after an outage for this preview only', async () => {
+		const { service, selection, request, detail } = preview(60);
+		request.mockRejectedValueOnce(new Error('offline'));
+		const plan = await service.prepare(selection);
+		expect(plan.failures).toEqual([]);
+		expect(request).toHaveBeenCalledTimes(1);
+		expect(detail).toHaveBeenCalledTimes(plan.diffs.length);
+		request.mockClear();
+		expect((await service.prepare(selection)).diffs).toEqual(plan.diffs);
+		expect(request).toHaveBeenCalled();
+	});
+});
 
 describe('comprehensive sync invariants', () => {
 	it('finds renamed existing notes under an inferred custom template root and creates no duplicate', async () => {

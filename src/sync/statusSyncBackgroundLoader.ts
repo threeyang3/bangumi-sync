@@ -1,5 +1,6 @@
-import { Subject, SubjectType } from '../../common/api/types';
+import { Subject, SubjectType, UserEpisodeCollection } from '../../common/api/types';
 import { parseInfoByType } from '../../common/parser/infoboxParser';
+import { PreviewSubject } from '../api/previewSubjects';
 import { BangumiClient } from '../api/client';
 import { EpisodeStatusManager } from '../episode/episodeStatusManager';
 import { tn } from '../i18n';
@@ -17,6 +18,7 @@ import {
 } from './statusSyncTypes';
 
 export interface BackgroundUpdateCallbacks {
+	readPreview?: (id: number) => Promise<PreviewSubject | undefined>;
 	isDisposed: () => boolean;
 	updateDiff: (subjectId: number, patch: Partial<StatusSyncDiff>) => void;
 	updateBackgroundProgress: (completed: number, total: number) => void;
@@ -67,12 +69,16 @@ export class StatusSyncBackgroundLoader {
 			callbacks.updateDiff(snapshot.subjectId, loadingPatch);
 
 			try {
+				const [preview, entries] = callbacks.readPreview && snapshot.localSnapshot.shouldLoadEpisodeStatus
+					? await Promise.all([callbacks.readPreview(snapshot.subjectId), this.client.getUserEpisodeStatus(snapshot.subjectId)])
+					: [];
+				if (callbacks.isDisposed()) return;
 				const [episodeStatus, platformResult] = await Promise.all([
 					selection.user.episodeStatus && snapshot.localSnapshot.shouldLoadEpisodeStatus
-						? this.buildEpisodeStatusDiff(snapshot, context)
+						? this.buildEpisodeStatusDiff(snapshot, context, entries)
 						: Promise.resolve(null),
 					hasSelectedPlatformFields(selection) && snapshot.localSnapshot.shouldLoadPlatformData
-						? this.buildPlatformFieldDiffs(snapshot, context, selection)
+						? this.buildPlatformFieldDiffs(snapshot, context, selection, preview, entries)
 						: Promise.resolve(null),
 				]);
 
@@ -116,6 +122,8 @@ export class StatusSyncBackgroundLoader {
 		snapshot: StatusSyncSnapshot,
 		context: StatusSyncBuildContext,
 		selection: StatusSyncFieldSelection,
+		preview?: PreviewSubject,
+		entries?: UserEpisodeCollection[],
 	): Promise<{ fields: PlatformFieldDiff[]; payload?: PlatformSyncPayload; cloudPlatformSnapshot?: string; cloudEpisodesSnapshot?: string }> {
 		return this.getOrCreateCachedPromise(
 			context.platformDiffCache,
@@ -134,11 +142,10 @@ export class StatusSyncBackgroundLoader {
 					return { fields: [] };
 				}
 
-				const subject = await this.getOrCreateCachedPromise(
-					context.subjectCache,
-					snapshot.subjectId,
-					() => this.client.getSubject(snapshot.subjectId),
-				);
+				// GraphQL eps excludes specials. The complete REST collection includes even unmarked episodes.
+				const subject = preview && preview.type === collection.subject_type && entries
+					? { ...preview, total_episodes: entries.length, platform: undefined }
+					: await this.getOrCreateCachedPromise(context.subjectCache, snapshot.subjectId, () => this.client.getSubject(snapshot.subjectId));
 				const parsedInfo = parseInfoByType(subject.infobox, subject.type, subject.platform);
 				const cloudPayload = this.buildPlatformSyncPayload(subject, parsedInfo);
 				const cloudPlatformSnapshot = context.captureCloudSnapshots ? cloudSnapshot(Object.fromEntries(Object.entries(cloudPayload)
@@ -233,7 +240,7 @@ export class StatusSyncBackgroundLoader {
 				);
 
 				const episodes = context.captureCloudSnapshots && fields.some(field => field.key === 'episodeCount' && field.hasDiff)
-					? (await this.client.getEpisodes(snapshot.subjectId)).data : undefined;
+					? entries?.map(entry => entry.episode) ?? (await this.client.getEpisodes(snapshot.subjectId)).data : undefined;
 				if (!context.captureCloudSnapshots && fields.length === 0) return { fields: [] };
 				return { fields, payload: cloudPayload, cloudPlatformSnapshot,
 					cloudEpisodesSnapshot: episodes ? cloudSnapshot([...episodes].sort((a, b) => a.id - b.id)) : undefined };
@@ -241,7 +248,7 @@ export class StatusSyncBackgroundLoader {
 		);
 	}
 
-	private buildPlatformSyncPayload(subject: Subject, parsedInfo: ReturnType<typeof parseInfoByType>): PlatformSyncPayload {
+	private buildPlatformSyncPayload(subject: Pick<Subject, 'total_episodes' | 'eps' | 'volumes'>, parsedInfo: ReturnType<typeof parseInfoByType>): PlatformSyncPayload {
 		const episodeCount = subject.total_episodes || subject.eps || parsedInfo.episode || null;
 		const volumeCount = subject.volumes || parsedInfo.volumes || null;
 		const start = parsedInfo.start || null;
@@ -261,6 +268,7 @@ export class StatusSyncBackgroundLoader {
 	private async buildEpisodeStatusDiff(
 		snapshot: StatusSyncSnapshot,
 		context: StatusSyncBuildContext,
+		entries?: UserEpisodeCollection[],
 	): Promise<FieldDiff<string>> {
 		if (!this.episodeStatusManager || !snapshot.localSnapshot.shouldLoadEpisodeStatus) {
 			return {
@@ -276,7 +284,7 @@ export class StatusSyncBackgroundLoader {
 		const cloudMap = await this.getOrCreateCachedPromise(
 			context.cloudEpisodeStatusCache,
 			snapshot.subjectId,
-			() => this.episodeStatusManager!.getCloudEpisodeStatusMap(snapshot.subjectId),
+			() => this.episodeStatusManager!.getCloudEpisodeStatusMap(snapshot.subjectId, entries),
 		);
 
 		const localValue = this.episodeStatusManager.summarizeEpisodeStatuses(snapshot.localSnapshot.episodeStatusMap);

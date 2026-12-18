@@ -6,6 +6,7 @@ export const API_BASE_URL = 'https://api.bgm.tv';
 
 export const ENDPOINTS = {
 	// 条目相关
+	GRAPHQL: '/v0/graphql',
 	CALENDAR: '/calendar',
 	SUBJECTS: '/v0/subjects',
 	SUBJECT_BY_ID: (id: number) => `/v0/subjects/${id}`,

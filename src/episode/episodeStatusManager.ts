@@ -4,6 +4,7 @@
  */
 
 import { App, TFile } from 'obsidian';
+import { UserEpisodeCollection } from '../../common/api/types';
 import { BangumiClient } from '../api/client';
 import { LocalEpisodeStatus, EpisodeStatusType, getEpisodeStatusText } from './types';
 import { delay } from '../../common/utils/timing';
@@ -56,8 +57,8 @@ export class EpisodeStatusManager {
 	/**
 	 * 获取云端单集状态映射
 	 */
-	async getCloudEpisodeStatusMap(subjectId: number): Promise<Map<number, LocalEpisodeStatus>> {
-		const userEpisodes = await this.client.getUserEpisodeStatus(subjectId);
+	async getCloudEpisodeStatusMap(subjectId: number, entries?: UserEpisodeCollection[]): Promise<Map<number, LocalEpisodeStatus>> {
+		const userEpisodes = entries ?? await this.client.getUserEpisodeStatus(subjectId);
 		const statusMap = new Map<number, LocalEpisodeStatus>();
 
 		for (const userEp of userEpisodes) {
